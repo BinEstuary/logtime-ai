@@ -43,3 +43,12 @@ Các bản build chưa được ký số, nên Windows SmartScreen và macOS Gat
 ```bash
 ./deploy.sh
 ```
+
+## Cập nhật OTA (bản desktop)
+
+Bản desktop tự kiểm tra GitHub Releases mỗi 6 giờ và tải **bundle giao diện web** mới (không cần cài lại). Chỉ phần web được cập nhật OTA; thay đổi ở `electron/` hoặc `server/` vẫn cần phát hành bản cài đặt mới và nâng `otaMinShell` trong `package.json`.
+
+- Mỗi Release (tag `vX.Y.Z`) gồm thêm `ota.json` và `web-bundle-X.Y.Z.tar.gz` do job `ota` trong `.github/workflows/desktop.yml` tạo ra.
+- `ota.json` được ký Ed25519. Khóa công khai nhúng trong `electron/ota.ts`; khóa riêng chỉ nằm ở GitHub Secret `OTA_SIGNING_KEY` (không bao giờ commit). Bundle không có chữ ký hợp lệ sẽ bị từ chối dù repo công khai.
+- Phát hành: tăng version, tạo tag `vX.Y.Z` và push. Người dùng nhận bản mới ở lần kiểm tra kế tiếp và bấm "Khởi động lại" trong thông báo hoặc Cài đặt → Cập nhật ứng dụng.
+- Tạo cặp khóa mới: `openssl genpkey -algorithm ed25519 -out private.pem`, lấy 32 byte cuối của khóa công khai DER (base64) dán vào `PUBLIC_KEY_B64`, đặt `private.pem` vào secret `OTA_SIGNING_KEY`. Đổi khóa nghĩa là phải phát hành lại bản cài đặt.

@@ -2,7 +2,8 @@
   "name": "logtime",
   "productName": "LogTime AI",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "otaMinShell": "1.1.0",
   "description": "Trợ lý LogTime AI cho Redmine",
   "author": {
     "name": "Estuary Solutions",

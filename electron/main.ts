@@ -4,6 +4,7 @@ import { app, BrowserWindow, Menu, dialog, shell } from 'electron'
 import http from 'http'
 import fs from 'fs'
 import path from 'path'
+import { OtaUpdater } from './ota'
 import { AI_PROXIES, createApiMiddleware, resolveRedmineBin } from '../server/api'
 
 // Cổng cố định để origin (và localStorage chứa dữ liệu task) không đổi giữa các lần mở app
@@ -21,7 +22,8 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 }
 
-const webRoot = () => path.join(app.getAppPath(), 'dist')
+let ota: OtaUpdater | undefined
+const webRoot = () => ota?.webRoot() || path.join(app.getAppPath(), 'dist')
 
 // Binary redmine đi kèm app nằm trong resources/bin khi đã đóng gói
 const bundledBinDir = () =>
@@ -70,6 +72,28 @@ async function proxyToAi(req: http.IncomingMessage, res: http.ServerResponse, pr
   }
 }
 
+// Endpoint OTA nội bộ cho giao diện (trạng thái, kiểm tra ngay, khởi động lại để áp dụng). POST chỉ nhận từ chính origin của app.
+async function handleOta(req: http.IncomingMessage, res: http.ServerResponse) {
+  const json = (code: number, body: unknown) => {
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify(body))
+  }
+  if (!ota) return json(404, { error: 'OTA chỉ có trong bản đã đóng gói' })
+  const route = `${req.method} ${(req.url || '').split('?')[0]}`
+  if (req.method === 'POST' && req.headers.origin !== `http://${req.headers.host}`) return json(403, { error: 'Origin không hợp lệ' })
+  if (route === 'GET /ota/status') return json(200, ota.getStatus())
+  if (route === 'POST /ota/check') return json(200, await ota.check())
+  if (route === 'POST /ota/restart') {
+    json(200, { ok: true })
+    setTimeout(() => {
+      app.relaunch()
+      app.exit(0)
+    }, 300)
+    return
+  }
+  json(404, { error: 'Không tìm thấy' })
+}
+
 function startServer(): Promise<number> {
   const api = createApiMiddleware({
     redmineBin: resolveRedmineBin([bundledBinDir()]),
@@ -85,6 +109,7 @@ function startServer(): Promise<number> {
     const url = req.url || '/'
     const proxy = Object.entries(AI_PROXIES).find(([prefix]) => url === prefix || url.startsWith(prefix + '/'))
     if (proxy) return void proxyToAi(req, res, proxy[0], proxy[1])
+    if (url.startsWith('/ota/')) return void handleOta(req, res)
     if (url.startsWith('/api/')) return void api(req, res, () => serveStatic(req, res))
     serveStatic(req, res)
   })
@@ -128,6 +153,17 @@ function createWindow(port: number) {
     }
   })
 
+  // Bundle OTA hỏng (không tải được trang) → bỏ nó, dùng lại bản đi kèm trong app
+  let retried = false
+  win.webContents.on('did-fail-load', (_e, code, _d, _u, isMainFrame) => {
+    if (isMainFrame && code !== -3 && ota?.isRunningOta() && !retried) {
+      retried = true
+      ota.discardActive()
+      app.relaunch()
+      app.exit(0)
+    }
+  })
+
   void win.loadURL(appOrigin)
 }
 
@@ -145,6 +181,10 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null)
     try {
+      if (app.isPackaged) {
+        ota = new OtaUpdater(path.join(app.getPath('userData'), 'ota'), app.getVersion(), path.join(app.getAppPath(), 'dist'), app.getVersion())
+        ota.start()
+      }
       const port = await startServer()
       createWindow(port)
       app.on('activate', () => {
