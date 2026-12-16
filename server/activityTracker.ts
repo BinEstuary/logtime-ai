@@ -346,6 +346,13 @@ export class ActivityTracker {
     this.dirty = true
   }
 
+  /** Các sự kiện thô của một ngày (dùng để đối chiếu với hoạt động của agent) */
+  eventsOf(date: string): ActivityEvent[] {
+    const live = this.writer && date === this.day
+    if (live) this.flush()
+    return live ? [...this.events] : this.loadDay(date)
+  }
+
   summary(date: string) {
     const live = this.writer && date === this.day
     if (live) this.flush()

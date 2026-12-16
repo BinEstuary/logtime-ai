@@ -19,6 +19,8 @@ import {
 import type { Task } from "./aiService";
 import { matchTaskByName } from "./taskMatch";
 import { applyTaskPrefix } from "./taskPrefix";
+import { lookupParentIssue, rememberParentIssue } from "./workspaceMap";
+import { loadRedmineDefaults, FALLBACK_ACTIVITY } from "./redmineDefaults";
 import { analyzeRedmineMapping, extractSearchQuery, type RedmineMatchSuggestion } from "./aiRedmineService";
 import type { AiConfig } from "./aiClient";
 
@@ -50,7 +52,7 @@ interface Row {
   activity: string;
 }
 
-const DEFAULT_ACTIVITY = "Development";
+const defaultActivity = () => loadRedmineDefaults().activity || FALLBACK_ACTIVITY;
 
 interface Props {
   entries: LogEntryInput[];
@@ -94,7 +96,7 @@ const buildInitialRows = (entries: LogEntryInput[]): Row[] =>
       error,
       newSubject: task.name,
       excluded: false,
-      activity: DEFAULT_ACTIVITY,
+      activity: defaultActivity(),
     };
   });
 
@@ -172,6 +174,28 @@ export default function LogTimeConfirmModal({
   const runAiSuggestion = async (row: Row) => {
     patchRow(row.key, { aiLoading: true });
     try {
+      // Dự án đã từng chọn task cha → dùng lại, không cần hỏi AI
+      const rememberedParent = row.task.redmineProject ? lookupParentIssue(row.task.redmineProject) : undefined;
+      if (rememberedParent) {
+        try {
+          const parent = await fetchIssue(rememberedParent);
+          if (parent && !parent.status?.is_closed) {
+            patchRow(row.key, {
+              aiLoading: false,
+              ai: {
+                type: "subtask",
+                parentIssueId: parent.id,
+                parentIssueSubject: parent.subject,
+                confidence: "high",
+                reason: "Dùng lại task cha đã chọn lần trước cho dự án này",
+              },
+            });
+            return;
+          }
+        } catch {
+          /* task cha không còn → hỏi AI như thường */
+        }
+      }
       if (!myIssuesRef.current) {
         const mine = await postJson("/api/redmine/search", { assignee: "me", status: "open" });
         myIssuesRef.current = Array.isArray(mine) ? mine : [];
@@ -262,9 +286,11 @@ export default function LogTimeConfirmModal({
         parent: parent.id,
         subject: applyTaskPrefix(taskPrefix, subject),
         estimatedHours: row.task.duration || undefined,
+        tracker: loadRedmineDefaults().tracker,
       });
       if (!created?.id) throw new Error(created?.error || "Không tạo được task con");
       issueCache.current.delete(parent.id);
+      if (row.task.redmineProject) rememberParentIssue(row.task.redmineProject, parent.id);
       antdMessage.success({ content: `Đã tạo task con #${created.id}`, key: msgKey });
       await applyIssue(row, created.id);
     } catch (e: any) {

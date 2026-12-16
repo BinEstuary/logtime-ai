@@ -22,6 +22,20 @@ export default defineConfig({
       }
     }
   ],
+  build: {
+    rolldownOptions: {
+      output: {
+        // Tách thư viện lớn thành chunk riêng để trình duyệt cache và tải song song
+        codeSplitting: {
+          groups: [
+            { name: 'vendor-charts', test: /node_modules[\\/](recharts|d3-|victory-vendor)/ },
+            { name: 'vendor-ai', test: /node_modules[\\/](openai|groq-sdk)/ },
+            { name: 'vendor-antd', test: /node_modules[\\/](antd|@ant-design|rc-|@rc-component)/ },
+          ],
+        },
+      },
+    },
+  },
   server: {
     allowedHosts: ['logtime.estuary'],
     proxy: Object.fromEntries(

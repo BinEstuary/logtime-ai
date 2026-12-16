@@ -1,6 +1,6 @@
 // Phần "Tóm tắt hoạt động" trên thẻ ngày: tổng giờ + cây Project › Subproject › task gợi ý, sẵn sàng tạo task.
 import { useMemo, type ReactNode } from "react";
-import { Tree, Tag, Button, Tooltip, Typography, Space } from "antd";
+import { Tree, Tag, Button, Tooltip, Typography } from "antd";
 import { FolderOutlined, QuestionCircleOutlined, PlusOutlined, CheckOutlined, ExpandOutlined, DeleteOutlined, FundViewOutlined } from "@ant-design/icons";
 import type { StoredDaySummary, SummaryRow } from "./activitySummaryStore";
 
@@ -126,12 +126,12 @@ export default function DaySummaryTree({ summary, projects, onCreateRows, onOpen
           : {
               key: n.key,
               title: (
-                <Space size={4}>
-                  {n.title}
-                  <Text type="secondary" style={{ fontSize: 11 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                  <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{n.title}</span>
+                  <Text type="secondary" style={{ fontSize: 11, flexShrink: 0, whiteSpace: "nowrap" }}>
                     {n.hours.toFixed(1)}h
                   </Text>
-                </Space>
+                </div>
               ),
               children: decorate(n.children),
             }

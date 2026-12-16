@@ -15,6 +15,17 @@ export interface AgentProjectActivity {
   firstAt: string
   lastAt: string
   estimatedMinutes: number
+  /** Các khoảng thời gian (ms epoch) thực sự làm việc; dùng để hợp nhất giữa các agent mà không cộng chồng */
+  intervals?: [number, number][]
+  /** Hành động cụ thể của agent (nếu nguồn ghi lại được) */
+  actions?: AgentActions
+}
+
+export interface AgentActions {
+  commands: number
+  fileChanges: number
+  files: string[]
+  threads: string[]
 }
 
 export interface AgentSourceResult {
@@ -63,6 +74,37 @@ export const estimateActiveMinutes = (timestamps: number[]) => {
   return Math.round(minutes)
 }
 
+export type Interval = [number, number]
+
+/** Gộp các khoảng giao nhau (hoặc cách nhau không quá bridgeMs) thành các khoảng rời nhau */
+export const mergeIntervals = (list: Interval[], bridgeMs = 0): Interval[] => {
+  const sorted = list.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0])
+  const out: Interval[] = []
+  for (const [a, b] of sorted) {
+    const last = out[out.length - 1]
+    if (last && a <= last[1] + bridgeMs) last[1] = Math.max(last[1], b)
+    else out.push([a, b])
+  }
+  return out
+}
+
+/** Cắt các khoảng theo cửa sổ [from, to) */
+export const clipIntervals = (list: Interval[], from: number, to: number): Interval[] =>
+  list.map(([a, b]) => [Math.max(a, from), Math.min(b, to)] as Interval).filter(([a, b]) => b > a)
+
+export const sumMinutes = (list: Interval[]) => list.reduce((s, [a, b]) => s + (b - a) / 60000, 0)
+
+/** Suy ra khoảng làm việc từ các mốc prompt: mỗi prompt kéo dài tới prompt sau (tối đa 30 phút), prompt cuối +10 phút */
+export const intervalsFromTimes = (timestamps: number[]): Interval[] => {
+  const sorted = [...timestamps].sort((a, b) => a - b)
+  return mergeIntervals(
+    sorted.map((t, i) => {
+      const next = sorted[i + 1]
+      return [t, next === undefined ? t + TAIL_AFTER_LAST_PROMPT_MIN * 60000 : Math.min(next, t + MAX_ACTIVE_GAP_MIN * 60000)] as Interval
+    })
+  )
+}
+
 /**
  * Gom các prompt (đã có mốc thời gian, tên project) theo project của một ngày.
  * Mỗi bộ đọc chỉ cần đưa ra danh sách { project, text, ts } rồi gọi hàm này.
@@ -89,6 +131,7 @@ export const groupPromptsByProject = (
     firstAt: toVnTime(Math.min(...times)),
     lastAt: toVnTime(Math.max(...times)),
     estimatedMinutes: estimateActiveMinutes(times),
+    intervals: intervalsFromTimes(times),
   }))
   return projects.sort((a, b) => b.estimatedMinutes - a.estimatedMinutes)
 }

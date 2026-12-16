@@ -28,6 +28,9 @@ import type { AiConfig } from "./aiClient";
 import { summarizeDayActivityWithAI, type Task, type DayActivitySummary } from "./aiService";
 import { matchTaskByName } from "./taskMatch";
 import { applyTaskPrefix } from "./taskPrefix";
+import { lookupWorkspace, rememberWorkspace, rememberParentIssue, bumpProjectUsage, frequentProjects } from "./workspaceMap";
+import { buildDigestRows } from "./digestRows";
+import { loadRedmineDefaults } from "./redmineDefaults";
 import { loadDaySummary, saveDaySummary, summaryRowToTask, type StoredDaySummary, type SummaryRow } from "./activitySummaryStore";
 
 const { Text, Paragraph } = Typography;
@@ -281,12 +284,52 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
     }
   };
 
+  const digest: any = agentHistory?.digest;
   const claudeProjects: any[] = agentHistory?.claude?.projects || [];
   const antigravity: any[] = agentHistory?.antigravity?.conversations || [];
   // Các agent khác (Codex, Gemini CLI, Kiro, Goose, opencode, Zed, Copilot CLI, Cline...) — mỗi nguồn có danh sách project
   const otherAgents: { id: string; label: string; available: boolean; error?: string; projects: any[] }[] = agentHistory?.agents || [];
   const otherProjectCount = otherAgents.reduce((n, a) => n + a.projects.length, 0);
   const hasAnyData = (activity?.activeMinutes || 0) > 0 || claudeProjects.length > 0 || antigravity.length > 0 || otherProjectCount > 0;
+
+  // Ưu tiên ánh xạ đã ghi nhớ (workspace → project/issue Redmine), sau đó mới tới gợi ý của AI
+  const mappedTarget = (workspace: string, guess?: string): { redmineProject?: string; redmineIssue?: number } => {
+    const m = lookupWorkspace(workspace);
+    if (m?.redmineProject && (redmineProjects.length === 0 || redmineProjects.includes(m.redmineProject))) {
+      return { redmineProject: m.redmineProject, redmineIssue: m.redmineIssue };
+    }
+    return { redmineProject: guess && redmineProjects.includes(guess) ? guess : undefined };
+  };
+
+  // Tạo nhanh các dòng giờ từ thống kê hoạt động (không cần AI), tổng không vượt số giờ còn thiếu trong ngày
+  const handleQuickFromDigest = () => {
+    if (!digest?.projects?.length) return;
+    const keptRows = rows.filter((r) => r.added);
+    const keptHours = keptRows.reduce((s, r) => s + r.hours, 0);
+    const remaining = Math.max(0, 8 - loggedHours - keptHours);
+    const budget = Math.min(remaining, Math.max(0.5, digest.totalMinutes / 60));
+    if (remaining < 0.5) {
+      antdMessage.info("Ngày này đã log đủ 8 giờ.");
+      return;
+    }
+    const keptNames = new Set(keptRows.map((r) => r.name.trim().toLowerCase()));
+    const stamp = Date.now();
+    const fresh: SuggestionRow[] = buildDigestRows(digest.projects, budget)
+      .filter((r) => !keptNames.has(r.name.trim().toLowerCase()))
+      .map((r, i) => ({ key: `${stamp}-d${i}`, checked: true, ...r, ...mappedTarget(r.workspace) }));
+    if (fresh.length === 0) {
+      antdMessage.info("Không có hoạt động mới để tạo dòng giờ.");
+      return;
+    }
+    const overview = summary?.overview || `Tạo nhanh từ thống kê hoạt động (~${fmtMinutes(digest.totalMinutes)} làm việc).`;
+    const nextRows = [...keptRows, ...fresh];
+    const at = new Date().toISOString();
+    setSummary({ overview, projects: [] });
+    setRows(nextRows);
+    setCreatedAt(at);
+    persist(overview, nextRows, at);
+    antdMessage.success(`Đã tạo ${fresh.length} dòng (${fresh.reduce((s, r) => s + r.hours, 0).toFixed(1)}h). Kiểm tra rồi thêm vào kế hoạch.`);
+  };
 
   const handleSummarize = async () => {
     setIsSummarizing(true);
@@ -295,6 +338,7 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
         {
           date,
           agentHistory: {
+            digest,
             claude: claudeProjects.map((p) => ({
               project: p.name,
               promptCount: p.promptCount,
@@ -339,7 +383,7 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
           name: t.name,
           hours: t.hours,
           evidence: t.evidence,
-          redmineProject: p.redmineProjectGuess && redmineProjects.includes(p.redmineProjectGuess) ? p.redmineProjectGuess : undefined,
+          ...mappedTarget(p.workspace, p.redmineProjectGuess),
         }))
       ).filter((r) => !keptNames.has(r.name.trim().toLowerCase()));
       const nextRows: SuggestionRow[] = [...keptRows, ...freshRows];
@@ -398,6 +442,7 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
     const issues = projectName ? issuesByProject[projectName] : undefined;
     const keepIssue = !!issues && issues.some((i) => i.id === row.redmineIssue);
     patchRow(row.key, { redmineProject: projectName, redmineIssue: keepIssue ? row.redmineIssue : undefined });
+    if (projectName) rememberWorkspace(row.workspace, { redmineProject: projectName });
     if (projectName) void loadProjectIssues(projectName);
   };
 
@@ -438,7 +483,8 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
     let parentTask: any;
     try {
       parentTask = await post({ project: project.id, parent: parentIssueId, subject: title, allowRoot: true });
-      const child = await post({ parent: parentTask.id, subject: childSubject, estimatedHours: row.hours || undefined });
+      rememberParentIssue(projectName, parentTask.id);
+      const child = await post({ parent: parentTask.id, subject: childSubject, estimatedHours: row.hours || undefined, tracker: loadRedmineDefaults().tracker, });
       const parentIssue = {
         id: parentTask.id,
         subject: parentTask.subject || title,
@@ -463,6 +509,7 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
     const projectName = row.redmineProject;
     const subject = applyTaskPrefix(taskPrefix, row.name);
     if (!projectName) return false;
+    rememberParentIssue(projectName, parentIssueId);
     if (!subject) {
       antdMessage.warning("Dòng tóm tắt chưa có tên task!");
       return false;
@@ -472,7 +519,7 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
       const res = await fetch("/api/redmine/create-issue", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ parent: parentIssueId, subject, estimatedHours: row.hours || undefined }),
+        body: JSON.stringify({ parent: parentIssueId, subject, estimatedHours: row.hours || undefined, tracker: loadRedmineDefaults().tracker, }),
       });
       const child = await res.json();
       if (!child?.id) throw new Error(child?.error || "Không tạo được subtask");
@@ -493,7 +540,28 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
   const selected = rows.filter((r) => r.checked && !r.added && r.name.trim() && r.hours > 0);
   const selectedHours = selected.reduce((s, r) => s + r.hours, 0);
 
+  // Project hay dùng lên đầu danh sách chọn
+  const projectOptions = useMemo<any[]>(() => {
+    const freq = frequentProjects().filter((p) => redmineProjects.includes(p));
+    const rest = redmineProjects.filter((p) => !freq.includes(p)).map((p) => ({ value: p, label: p }));
+    return freq.length ? [{ label: "Hay dùng", options: freq.map((p) => ({ value: p, label: p })) }, { label: "Tất cả dự án", options: rest }] : rest;
+  }, [redmineProjects]);
+
+  // Cộng phần giờ còn thiếu (tới 8h/ngày) vào dòng đang chọn có nhiều giờ nhất
+  const topUpTo8h = () => {
+    const missing = Math.floor((8 - loggedHours - selectedHours) * 2) / 2;
+    if (missing < 0.5 || selected.length === 0) return;
+    const top = selected.reduce((a, b) => (b.hours > a.hours ? b : a));
+    patchRow(top.key, { hours: top.hours + missing });
+  };
+
   const handleAdd = () => {
+    selected.forEach((r) => {
+      if (r.redmineProject) {
+        rememberWorkspace(r.workspace, { redmineProject: r.redmineProject, redmineIssue: r.redmineIssue });
+        bumpProjectUsage(r.redmineProject);
+      }
+    });
     onAddTasks(date, selected.map(summaryRowToTask));
     const addedKeys = new Set(selected.map((r) => r.key));
     persist(summary?.overview || "", rows.map((r) => (addedKeys.has(r.key) ? { ...r, added: true, checked: false } : r)));
@@ -621,6 +689,65 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
             </Card>
           )}
 
+          {digest && digest.projects.length > 0 && (
+            <Card
+              size="small"
+              title={
+                <Space>
+                  <ThunderboltOutlined /> Tổng hợp trong ngày
+                </Space>
+              }
+              extra={
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  ~{fmtMinutes(digest.totalMinutes)} làm việc
+                  {digest.unattendedMinutes > 0 && ` · ${fmtMinutes(digest.unattendedMinutes)} agent chạy khi vắng máy`}
+                  {digest.parallelMinutes > 0 && ` · ${fmtMinutes(digest.parallelMinutes)} chạy song song`}
+                </Text>
+              }
+            >
+              <Collapse
+                size="small"
+                ghost
+                items={digest.projects.map((p: any) => ({
+                  key: `d-${p.project}`,
+                  label: (
+                    <Space wrap>
+                      <Text strong>{p.name}</Text>
+                      <Tag color="green">~{fmtMinutes(p.minutes)}</Tag>
+                      {p.unattendedMinutes > 0 && <Tag>+{fmtMinutes(p.unattendedMinutes)} vắng máy</Tag>}
+                      {p.sources.map((src: string) => (
+                        <Tag key={src} color="cyan">
+                          {src}
+                        </Tag>
+                      ))}
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {p.promptCount} prompt · {p.actions.commands} lệnh · {p.actions.fileChanges} lần sửa file
+                      </Text>
+                    </Space>
+                  ),
+                  children: (
+                    <div style={{ fontSize: 12 }}>
+                      <div>
+                        {p.sessions.map((s: any, i: number) => (
+                          <Tag key={i}>
+                            {s.from}–{s.to} ({fmtMinutes(s.minutes)})
+                          </Tag>
+                        ))}
+                      </div>
+                      {p.actions.threads.length > 0 && <div style={{ marginTop: 4 }}>Chủ đề: {p.actions.threads.join(" · ")}</div>}
+                      {p.actions.files.length > 0 && (
+                        <div style={{ marginTop: 4 }} title={p.actions.files.join("\n")}>
+                          File đã sửa: {p.actions.files.slice(0, 5).join(", ")}
+                          {p.actions.files.length > 5 && ` (+${p.actions.files.length - 5})`}
+                        </div>
+                      )}
+                    </div>
+                  ),
+                }))}
+              />
+            </Card>
+          )}
+
           {agentHistory && (
             <Card
               size="small"
@@ -714,11 +841,18 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
               </Space>
             }
             extra={
-              <Tooltip title="Dữ liệu ở trên (đã che secret) sẽ được gửi tới AI provider đang cấu hình">
-                <Button type="primary" size="small" icon={<RobotOutlined />} loading={isSummarizing} disabled={!hasAnyData} onClick={handleSummarize}>
-                  {summary ? "Tóm tắt lại" : "Tóm tắt bằng AI"}
-                </Button>
-              </Tooltip>
+              <Space size={6}>
+                <Tooltip title="Tạo sẵn các dòng giờ từ thống kê hoạt động (không cần AI), tổng không vượt 8h/ngày">
+                  <Button size="small" icon={<ThunderboltOutlined />} disabled={!digest?.projects?.length} onClick={handleQuickFromDigest}>
+                    {date === dayjs().format("YYYY-MM-DD") ? "Log từ thống kê hôm nay" : "Log từ thống kê"}
+                  </Button>
+                </Tooltip>
+                <Tooltip title="Dữ liệu ở trên (đã che secret) sẽ được gửi tới AI provider đang cấu hình">
+                  <Button type="primary" size="small" icon={<RobotOutlined />} loading={isSummarizing} disabled={!hasAnyData} onClick={handleSummarize}>
+                    {summary ? "Tóm tắt lại" : "Tóm tắt bằng AI"}
+                  </Button>
+                </Tooltip>
+              </Space>
             }
           >
             {!summary ? (
@@ -730,6 +864,17 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
             ) : (
               <Space orientation="vertical" style={{ width: "100%" }} size={10}>
                 {summary.overview && <Paragraph style={{ marginBottom: 0 }}>{summary.overview}</Paragraph>}
+                {rows.length > 0 && (
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    Đã log {loggedHours.toFixed(1)}h · đang chọn {selectedHours.toFixed(1)}h ·{" "}
+                    {loggedHours + selectedHours >= 8 ? "đủ 8h" : `còn thiếu ${(8 - loggedHours - selectedHours).toFixed(1)}h`}
+                    {loggedHours + selectedHours <= 7.5 && selected.length > 0 && (
+                      <Button type="link" size="small" onClick={topUpTo8h}>
+                        Bổ sung đủ 8h
+                      </Button>
+                    )}
+                  </Text>
+                )}
                 {rows.length === 0 && <Text type="secondary">AI không gợi ý task nào (có thể đã log đủ).</Text>}
                 {workspaces.map((ws) => (
                   <div key={ws}>
@@ -757,12 +902,12 @@ export default function ActivitySummaryModal({ date, aiConfig, existingEntries, 
                               allowClear
                               showSearch
                               disabled={r.added}
-                              placeholder="Dự án Redmine"
+                              placeholder={lookupWorkspace(r.workspace)?.redmineProject ? "Dự án Redmine" : "Chọn 1 lần, lần sau tự điền"}
                               style={{ width: 240 }}
                               popupMatchSelectWidth={false}
                               value={r.redmineProject}
                               onChange={(v) => setRowProject(r, v)}
-                              options={redmineProjects.map((p) => ({ value: p, label: p }))}
+                              options={projectOptions}
                             />
                             <Select
                               size="small"

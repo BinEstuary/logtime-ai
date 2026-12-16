@@ -12,20 +12,15 @@ const MAX_NOTE_CHARS = 500
 const MAX_ACTIVE_GAP_MIN = 30
 const TAIL_AFTER_LAST_PROMPT_MIN = 10
 
-import { AGENT_READERS, AGENT_READER_IDS, type AgentReaderId, type AgentSourceResult } from './agents'
+import { AGENT_READERS, AGENT_READER_IDS, type AgentReaderId, type AgentSourceResult, type AgentProjectActivity } from './agents'
+import { intervalsFromTimes } from './agents/common'
+import { buildDayDigest, type DayDigest } from './dayDigest'
+import type { ActivityEvent } from './activityTracker'
 
 export type AgentSource = 'claude' | 'antigravity' | AgentReaderId
 export const ALL_AGENT_SOURCES: AgentSource[] = ['claude', 'antigravity', ...AGENT_READER_IDS]
 
-export interface ClaudeProjectActivity {
-  project: string
-  name: string
-  prompts: string[]
-  promptCount: number
-  firstAt: string
-  lastAt: string
-  estimatedMinutes: number
-}
+export type ClaudeProjectActivity = AgentProjectActivity
 
 export interface AntigravityConversation {
   id: string
@@ -42,6 +37,8 @@ export interface AgentHistoryResult {
   antigravity?: { available: boolean; error?: string; conversations: AntigravityConversation[] }
   /** Các nguồn khác (Codex, Gemini CLI, Kiro, Goose, opencode, Zed, Copilot CLI, Cline...) */
   agents?: AgentSourceResult[]
+  /** Bản hợp nhất theo project của mọi nguồn, đã loại chồng lấn và đối chiếu AFK */
+  digest?: DayDigest
 }
 
 const historyHome = () => process.env.AGENT_HISTORY_HOME || os.homedir()
@@ -108,6 +105,7 @@ function readClaudeHistory(date: string): AgentHistoryResult['claude'] {
     firstAt: toVnTime(Math.min(...times)),
     lastAt: toVnTime(Math.max(...times)),
     estimatedMinutes: estimateActiveMinutes(times),
+    intervals: intervalsFromTimes(times),
   }))
   projects.sort((a, b) => b.estimatedMinutes - a.estimatedMinutes)
   return { available: true, projects }
@@ -206,7 +204,7 @@ async function readAntigravityHistory(date: string): Promise<AgentHistoryResult[
 const AGENT_CACHE_TTL_MS = 2 * 60 * 1000
 const agentCache = new Map<string, { at: number; value: AgentSourceResult }>()
 
-export async function readAgentHistory(date: string, sources: AgentSource[]): Promise<AgentHistoryResult> {
+export async function readAgentHistory(date: string, sources: AgentSource[], events: ActivityEvent[] = []): Promise<AgentHistoryResult> {
   const result: AgentHistoryResult = { date }
   if (sources.includes('claude')) {
     try {
@@ -236,5 +234,13 @@ export async function readAgentHistory(date: string, sources: AgentSource[]): Pr
       })
     )
   }
+  result.digest = buildDayDigest(
+    date,
+    [
+      { label: 'Claude Code', projects: result.claude?.projects ?? [] },
+      ...(result.agents ?? []).map((a) => ({ label: a.label, projects: a.projects })),
+    ],
+    events
+  )
   return result
 }

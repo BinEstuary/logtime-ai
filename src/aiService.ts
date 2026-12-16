@@ -418,10 +418,11 @@ export async function summarizeDayActivityWithAI(
   const budget = Math.max(0, Math.min(8 - loggedHours, activeHours > 0 ? activeHours : 8));
 
   const systemPrompt = `Bạn là trợ lý tổng hợp hoạt động làm việc trong ngày để log time lên Redmine.
-Dữ liệu gồm: lịch sử làm việc với AI agent (Claude Code: prompt theo thư mục project; Antigravity: hội thoại theo workspace),
+Dữ liệu gồm: "digest" (bản hợp nhất theo project của mọi AI agent, gồm Claude Code, T3 Code, Codex...: minutes là giờ làm việc đã loại chồng lấn giữa các agent/project và loại phần vắng máy, unattendedMinutes là agent chạy khi người dùng vắng máy, sessions là các phiên liên tục, actions là số lệnh/file đã sửa/chủ đề chat), cùng lịch sử thô của từng agent (Claude Code: prompt theo thư mục project; Antigravity: hội thoại theo workspace),
 thời gian dùng máy (activeMinutes, timeline, app/cửa sổ nếu có), các entry đã log và các task đã có trong kế hoạch.
 
 Hãy:
+0. Ưu tiên digest để tính giờ: "minutes" của từng project trong digest là căn cứ chính, KHÔNG cộng lại thời gian của các nguồn thô (sẽ bị tính trùng). Dùng actions (file đã sửa, chủ đề) và prompts để đặt tên task cho đúng việc đã làm.
 1. Gom hoạt động theo dự án (workspace/thư mục). Bỏ qua hoạt động vặt, không liên quan công việc.
 2. Với mỗi dự án, gợi ý 1-4 task, đặt tên ngắn gọn theo kiểu tiêu đề task Redmine bằng tiếng Việt (ví dụ "Xây dựng màn hình xác nhận log time"), kèm "evidence" là bằng chứng ngắn từ dữ liệu.
 3. Số giờ mỗi task là bội số của 0.5, tối thiểu 0.5. TỔNG giờ gợi ý KHÔNG vượt quá ${budget.toFixed(1)}h (8h trừ giờ đã log, và không vượt thời gian thực sự dùng máy).

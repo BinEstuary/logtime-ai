@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, lazy, Suspense } from "react";
 import {
   ConfigProvider,
   theme,
@@ -19,6 +19,7 @@ import {
   Tooltip,
   Modal,
   message as antdMessage,
+  notification as antdNotification,
   Empty,
   InputNumber,
   Badge,
@@ -67,13 +68,23 @@ import {
   MoreOutlined,
 } from "@ant-design/icons";
 import dayjs from "dayjs";
+import { ticketsForDay, priorityDistribution, rangeStats } from "./ticketStats";
+import "./seasons.css";
+import type { MenuProps } from "antd";
+const SeasonEffects = lazy(() => import("./SeasonEffects"));
+import { PALETTE_VAR_NAMES, paletteFor } from "./seasonPalette";
+import { SEASONS, SEASON_LABELS, SEASON_EFFECT_HINT, faviconFor, loadSeasonSettings, logoFor, resolveSeason, saveSeasonSettings, type SeasonMode, type SeasonSettings } from "./seasonTheme";
+import { loadRedmineDefaults, saveRedmineDefaults, FALLBACK_ACTIVITY, type RedmineDefaults } from "./redmineDefaults";
+import { clearWorkspaceMemory } from "./workspaceMap";
+import { computeKpi, defaultSchedule, loadKpiSettings, saveKpiSettings, DEFAULT_KPI_SETTINGS, type KpiLevel, type KpiSettings } from "./kpi";
 import confetti from "canvas-confetti";
 import type { Task, ChatMessage } from "./aiService";
 import { loadAiSettings, resolveAiConfig, saveAiSettings, PROVIDERS, type AiSettings } from "./aiClient";
 import AiSettingsPanel from "./AiSettings";
 import { loadTaskPrefix, saveTaskPrefix } from "./taskPrefix";
-import LogTimeConfirmModal, { type LogEntryInput } from "./LogTimeConfirmModal";
-import ActivitySummaryModal from "./ActivitySummaryModal";
+import type { LogEntryInput } from "./LogTimeConfirmModal";
+const LogTimeConfirmModal = lazy(() => import("./LogTimeConfirmModal"));
+const ActivitySummaryModal = lazy(() => import("./ActivitySummaryModal"));
 import DaySummaryTree from "./DaySummaryTree";
 import { loadDaySummary, saveDaySummary, summaryRowToTask, type StoredDaySummary, type SummaryRow } from "./activitySummaryStore";
 import {
@@ -315,7 +326,7 @@ const LogTimeHeatmap = ({ entries, themeMode }: { entries: any[], themeMode: "li
 
 export default function App() {
   // Giao diện: Chế độ sáng/tối và Tab hiển thị
-  const [themeMode, setThemeMode] = useState<"dark" | "light">("dark");
+  const [userThemeMode, setThemeMode] = useState<"dark" | "light">("dark");
 
   // Dữ liệu cho chế độ Ngày (Daily)
   const [selectedDate, setSelectedDate] = useState(dayjs().format("YYYY-MM-DD"));
@@ -406,6 +417,23 @@ export default function App() {
   const [dashboardSearch, setDashboardSearch] = useState("");
   const [dashboardStatusFilter, setDashboardStatusFilter] = useState("all");
   const [dashboardPriorityFilter, setDashboardPriorityFilter] = useState("all");
+  const [workDay, setWorkDay] = useState(dayjs());
+  const [statsFrom, setStatsFrom] = useState(dayjs("2027-01-01"));
+  const [seasonSettings, setSeasonSettings] = useState<SeasonSettings>(() => loadSeasonSettings());
+  const activeSeason = resolveSeason(seasonSettings.mode);
+  // Khi bật "đổi màu theo mùa", bảng màu mùa quyết định sáng/tối thay cho lựa chọn của người dùng
+  const seasonPalette = activeSeason && seasonSettings.palette ? paletteFor(activeSeason) : null;
+  const themeMode: "dark" | "light" = seasonPalette ? seasonPalette.base : userThemeMode;
+  const updateSeasonSettings = (next: SeasonSettings) => {
+    setSeasonSettings(next);
+    saveSeasonSettings(next);
+  };
+  const [kpiSettings, setKpiSettings] = useState<KpiSettings>(() => loadKpiSettings());
+  const [redmineDefaults, setRedmineDefaults] = useState<RedmineDefaults>(loadRedmineDefaults);
+  const [redmineTrackers, setRedmineTrackers] = useState<string[]>([]);
+  const [redmineActivities, setRedmineActivities] = useState<string[]>([]);
+  const [kpiDraft, setKpiDraft] = useState<KpiSettings | null>(null);
+  const [kpiEntries, setKpiEntries] = useState<any[]>([]);
 
   // ---- TÍNH NĂNG MỚI ----
 
@@ -462,6 +490,88 @@ export default function App() {
 
   const chatEndRef = useRef<HTMLDivElement>(null);
 
+  const [notifApi, notifContextHolder] = antdNotification.useNotification();
+  // Phím tắt: S = tóm tắt hôm nay, L = log kế hoạch hôm nay, ? = xem phím tắt (không kích hoạt khi đang gõ hoặc đang mở hộp thoại)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
+      if (document.querySelector(".ant-modal-wrap, .ant-select-dropdown:not(.ant-select-dropdown-hidden)")) return;
+      const key = e.key.toLowerCase();
+      const today = getVietnamToday();
+      if (key === "s") {
+        setActivitySummaryDate(today);
+      } else if (key === "l") {
+        const pending = getTasksForDate(today).filter((t) => !t.loggedAt && t.duration > 0);
+        if (pending.length === 0) antdMessage.info("Hôm nay chưa có task kế hoạch nào có số giờ để log. Bấm S để tạo từ thống kê.");
+        else openLogConfirm(pending.map((task) => ({ date: today, task })));
+      } else if (e.key === "?") {
+        antdMessage.info({ content: "Phím tắt: S = tóm tắt hoạt động hôm nay · L = log kế hoạch hôm nay · Chuột phải vào thẻ ngày/task = thao tác nhanh", duration: 6 });
+      } else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // Cập nhật OTA (chỉ có trong bản desktop đã đóng gói; ở web/dev endpoint trả 404 nên card ẩn đi)
+  const [otaStatus, setOtaStatus] = useState<{ shellVersion: string; bundleVersion: string; pendingVersion?: string; checking: boolean; lastCheck?: string; error?: string } | null>(null);
+  const otaNotifiedRef = useRef("");
+  const restartForOta = async () => {
+    await fetch("/ota/restart", { method: "POST" }).catch(() => undefined);
+  };
+  const refreshOta = async (check = false) => {
+    try {
+      const res = await fetch("/ota/" + (check ? "check" : "status"), { method: check ? "POST" : "GET" });
+      if (!res.ok) return;
+      const st = await res.json();
+      setOtaStatus(st);
+      if (st.pendingVersion && otaNotifiedRef.current !== st.pendingVersion) {
+        otaNotifiedRef.current = st.pendingVersion;
+        const key = `ota-${st.pendingVersion}`;
+        notifApi.info({
+          key,
+          title: `Có bản cập nhật ${st.pendingVersion}`,
+          description: "Đã tải xong. Khởi động lại để dùng bản mới.",
+          duration: 0,
+          actions: (
+            <Button type="primary" size="small" onClick={() => void restartForOta()}>
+              Khởi động lại
+            </Button>
+          ),
+        });
+      }
+    } catch {
+      /* không phải bản desktop */
+    }
+  };
+  useEffect(() => {
+    const first = setTimeout(() => void refreshOta(), 25_000);
+    const interval = setInterval(() => void refreshOta(), 30 * 60 * 1000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(interval);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (activeModule === "settings") void refreshOta();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeModule]);
+
+  const updateRedmineDefaults = (next: RedmineDefaults) => {
+    setRedmineDefaults(next);
+    saveRedmineDefaults(next);
+  };
+
+  // Tải danh sách tracker / activity của Redmine khi mở trang cài đặt
+  useEffect(() => {
+    if (activeModule !== "settings") return;
+    fetch("/api/redmine/trackers").then((r) => r.json()).then((l) => Array.isArray(l) && setRedmineTrackers(l.map((t: any) => t.name))).catch(() => undefined);
+    fetch("/api/redmine/activities").then((r) => r.json()).then((l) => Array.isArray(l) && setRedmineActivities(l.map((a: any) => a.name))).catch(() => undefined);
+  }, [activeModule]);
+
   // Cuộn khung chat xuống cuối khi chatHistory thay đổi
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -472,9 +582,6 @@ export default function App() {
     const savedTheme = localStorage.getItem("logtime_theme") as "dark" | "light" | null;
     if (savedTheme) {
       setThemeMode(savedTheme);
-      document.documentElement.setAttribute("data-theme", savedTheme);
-    } else {
-      document.documentElement.setAttribute("data-theme", "dark");
     }
   }, []);
 
@@ -483,7 +590,6 @@ export default function App() {
     const mode = checked ? "dark" : "light";
     setThemeMode(mode);
     localStorage.setItem("logtime_theme", mode);
-    document.documentElement.setAttribute("data-theme", mode);
   };
 
   // Tải dữ liệu LogTime Ngày
@@ -537,6 +643,47 @@ export default function App() {
     setTaskPrefix(loadTaskPrefix());
   }, []);
 
+  // Áp bảng màu, thuộc tính trang trí viền theo mùa lên <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute("data-theme", themeMode);
+    if (activeSeason) {
+      root.setAttribute("data-season", activeSeason);
+      root.setAttribute("data-season-edges", seasonSettings.edges ? "on" : "off");
+    } else {
+      root.removeAttribute("data-season");
+      root.removeAttribute("data-season-edges");
+    }
+    const vars = seasonSettings.palette && activeSeason ? paletteFor(activeSeason).vars : null;
+    for (const name of PALETTE_VAR_NAMES) {
+      if (vars) root.style.setProperty(name, vars[name]);
+      else root.style.removeProperty(name);
+    }
+  }, [themeMode, activeSeason, seasonSettings.palette, seasonSettings.edges]);
+
+  // Favicon theo mùa
+  useEffect(() => {
+    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (link) link.href = faviconFor(activeSeason);
+  }, [activeSeason]);
+
+  // Giờ thực tế đã log từ ngày bắt đầu kỳ KPI (cần toàn bộ, không giới hạn 150 dòng như danh sách Spent Time)
+  useEffect(() => {
+    if (activeModule !== "dashboard") return;
+    let cancelled = false;
+    fetch(`/api/redmine/time-entries?limit=20000&from=${statsFrom.format("YYYY-MM-DD")}`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (!cancelled) setKpiEntries(Array.isArray(data) ? data : []);
+      })
+      .catch(() => {
+        if (!cancelled) setKpiEntries([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeModule, statsFrom]);
+
   // Tải danh sách ticket của me cho dashboard
   const handleRefreshDashboardTickets = async () => {
     setIsLoadingDashboard(true);
@@ -544,7 +691,7 @@ export default function App() {
       const res = await fetch("/api/redmine/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ assignee: "me", status: "*" }),
+        body: JSON.stringify({ assignee: "me", status: "*", limit: 0 }),
       });
       const data = await res.json();
       if (Array.isArray(data)) {
@@ -643,25 +790,60 @@ export default function App() {
   }, [activeModule, savedRedmine.server, redmineKeyHint]);
 
 
-  // Browser notification: nhắc cuối ngày nếu chưa đủ 8h logged
+  // Nhắc cuối ngày nếu chưa đủ 8h: có hành động mở thẳng tóm tắt hôm nay để tạo nhanh dòng giờ
+  const reminderRef = useRef({ logged: 0, notified: "" });
   useEffect(() => {
-    if (notifPermission !== "granted") return;
+    const today = getVietnamToday();
+    reminderRef.current.logged = spentTimeEntries.filter((e) => e.spent_on === today).reduce((s, e) => s + (e.hours || 0), 0);
+  }, [spentTimeEntries]);
+
+  useEffect(() => {
     const checkReminder = () => {
-      const now = new Date();
-      const vnHour = parseInt(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Ho_Chi_Minh", hour: "numeric", hour12: false }).format(now));
+      const vnHour = parseInt(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Ho_Chi_Minh", hour: "numeric", hour12: false }).format(new Date()));
       if (vnHour < 16 || vnHour > 18) return;
       const today = getVietnamToday();
-      const todayLogged = spentTimeEntries.filter(e => e.spent_on === today).reduce((s, e) => s + (e.hours || 0), 0);
-      if (todayLogged < 8) {
-        new Notification("⏰ Nhắc nhở LogTime", {
-          body: `Hôm nay bạn đã log ${todayLogged.toFixed(1)}h / 8.0h. Nhớ cập nhật trước khi hết giờ!`,
-          icon: "/logo.png",
+      const logged = reminderRef.current.logged;
+      if (logged >= 8) return;
+      const slot = `${today}-${vnHour}`;
+      if (reminderRef.current.notified === slot) return;
+      reminderRef.current.notified = slot;
+      const openToday = () => {
+        window.focus();
+        setActivitySummaryDate(today);
+      };
+      const body = `Hôm nay bạn mới log ${logged.toFixed(1)}h / 8.0h. Bấm để xem thống kê và tạo nhanh các dòng giờ.`;
+      if (document.visibilityState === "visible") {
+        const key = `reminder-${slot}`;
+        notifApi.warning({
+          key,
+          title: "⏰ Nhắc nhở LogTime",
+          description: body,
+          duration: 0,
+          actions: (
+            <Button
+              type="primary"
+              size="small"
+              onClick={() => {
+                notifApi.destroy(key);
+                openToday();
+              }}
+            >
+              Log từ thống kê hôm nay
+            </Button>
+          ),
         });
+      } else if (notifPermission === "granted") {
+        const n = new Notification("⏰ Nhắc nhở LogTime", { body, icon: "/logo.png" });
+        n.onclick = () => {
+          n.close();
+          openToday();
+        };
       }
     };
-    const interval = setInterval(checkReminder, 30 * 60 * 1000);
+    // Không kiểm tra ngay lúc mở app: dữ liệu giờ đã log có thể chưa tải xong
+    const interval = setInterval(checkReminder, 5 * 60 * 1000);
     return () => clearInterval(interval);
-  }, [notifPermission, spentTimeEntries]);
+  }, [notifPermission]);
 
   // Pomodoro timer countdown
   useEffect(() => {
@@ -1431,6 +1613,92 @@ export default function App() {
     }
   };
 
+  // --- Thao tác nhanh (chuột phải) trên thẻ ngày / task kế hoạch ---
+  const writeDayTasks = (date: string, list: Task[]) => {
+    setWeeklyTasks((prev) => ({ ...prev, [date]: list }));
+    localStorage.setItem(`logtime_tasks_${date}`, JSON.stringify(list));
+    if (date === selectedDate) setTasks(list);
+  };
+
+  const nextWorkday = (date: string) => {
+    let d = dayjs(date).add(1, "day");
+    while (d.day() === 0 || d.day() === 6) d = d.add(1, "day");
+    return d.format("YYYY-MM-DD");
+  };
+
+  const handleMoveWeekTask = (date: string, task: Task, toDate: string) => {
+    if (toDate === date) return;
+    const fromBefore = getTasksForDate(date);
+    const toBefore = getTasksForDate(toDate);
+    writeDayTasks(date, fromBefore.filter((t) => t.id !== task.id));
+    writeDayTasks(toDate, [...toBefore, task]);
+    showUndo(`Đã chuyển "${task.name}" sang ${dayjs(toDate).format("DD/MM")}.`, () => {
+      writeDayTasks(date, fromBefore);
+      writeDayTasks(toDate, toBefore);
+    });
+  };
+
+  const handleDuplicateWeekTask = (date: string, task: Task) => {
+    const before = getTasksForDate(date);
+    writeDayTasks(date, [...before, { ...task, id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, loggedAt: undefined }]);
+    antdMessage.success("Đã nhân bản task.");
+  };
+
+  const handleClearDayPlan = (date: string) => {
+    const before = getTasksForDate(date);
+    const pending = before.filter((t) => !t.loggedAt);
+    if (pending.length === 0) return;
+    writeDayTasks(date, before.filter((t) => t.loggedAt));
+    showUndo(`Đã xoá ${pending.length} task chưa log của ${dayjs(date).format("DD/MM")}.`, () => writeDayTasks(date, before));
+  };
+
+  const dayContextMenu = (date: string, isWeekend: boolean): MenuProps => {
+    const pending = getTasksForDate(date).filter((t) => !t.loggedAt);
+    return {
+      items: [
+        { key: "summary", icon: <FundViewOutlined />, label: "Tóm tắt hoạt động / Log từ thống kê", disabled: isWeekend },
+        { key: "log", icon: <UploadOutlined />, label: `Log ${pending.length} task kế hoạch`, disabled: pending.filter((t) => t.duration > 0).length === 0 },
+        { type: "divider" },
+        { key: "clear", icon: <DeleteOutlined />, label: "Xoá kế hoạch chưa log", danger: true, disabled: pending.length === 0 },
+      ],
+      onClick: ({ key }) => {
+        if (key === "summary") setActivitySummaryDate(date);
+        if (key === "log") openLogConfirm(pending.filter((t) => t.duration > 0).map((task) => ({ date, task })));
+        if (key === "clear") handleClearDayPlan(date);
+      },
+    };
+  };
+
+  const taskContextMenu = (date: string, t: Task): MenuProps => ({
+    items: [
+      { key: "log", icon: <UploadOutlined />, label: "Log lên Redmine" },
+      {
+        key: "hours",
+        label: "Đặt số giờ",
+        children: [0.5, 1, 2, 4].map((h) => ({ key: `h-${h}`, label: `${h} giờ` })),
+      },
+      {
+        key: "move",
+        label: "Chuyển sang ngày",
+        children: [
+          { key: "m-today", label: "Hôm nay", disabled: date === getVietnamToday() },
+          { key: "m-next", label: `Ngày làm việc kế tiếp (${dayjs(nextWorkday(date)).format("DD/MM")})` },
+        ],
+      },
+      { key: "dup", label: "Nhân bản" },
+      { type: "divider" },
+      { key: "delete", icon: <DeleteOutlined />, label: "Xoá", danger: true },
+    ],
+    onClick: ({ key }) => {
+      if (key === "log") handleSyncSingleTaskToRedmine(date, t);
+      else if (key.startsWith("h-")) handleUpdateWeekDuration(date, t.id, Number(key.slice(2)));
+      else if (key === "m-today") handleMoveWeekTask(date, t, getVietnamToday());
+      else if (key === "m-next") handleMoveWeekTask(date, t, nextWorkday(date));
+      else if (key === "dup") handleDuplicateWeekTask(date, t);
+      else if (key === "delete") handleDeleteWeekTask(date, t.id);
+    },
+  });
+
   // Phân bổ logtime cả tuần bằng AI
   const handleAIWeeklyDistribute = async () => {
     // Kiểm tra xem có ngày nào có công việc hay không
@@ -1747,6 +2015,8 @@ export default function App() {
             subject: manualSubject,
             description: manualDescription,
             estimatedHours: manualEstimatedHours,
+            tracker: loadRedmineDefaults().tracker,
+            ...defaultSchedule(dayjs().format("YYYY-MM-DD"), Number(manualEstimatedHours) || undefined),
           }),
         });
         
@@ -1895,6 +2165,8 @@ export default function App() {
               subject: item.task.name,
               description: `Subtask created via bulk mapper for daily task: ${item.task.name}`,
               estimatedHours: item.task.duration > 0 ? item.task.duration : undefined,
+              tracker: loadRedmineDefaults().tracker,
+              ...defaultSchedule(dayjs().format("YYYY-MM-DD"), item.task.duration > 0 ? item.task.duration : undefined),
             }),
           });
           const createdIssue = await res.json();
@@ -1943,15 +2215,23 @@ export default function App() {
       theme={{
         algorithm: themeMode === "dark" ? theme.darkAlgorithm : theme.defaultAlgorithm,
         token: {
-          colorPrimary: themeMode === "dark" ? "#f0eee6" : "#5e5d59",
-          colorTextLightSolid: themeMode === "dark" ? "#141413" : "#ffffff",
-          colorBgBase: themeMode === "dark" ? "#141413" : "#faf9f5",
-          colorLink: themeMode === "dark" ? "#e8a383" : "#b0532f",
-          colorLinkHover: themeMode === "dark" ? "#f0bfa6" : "#8c3f22",
+          ...(seasonPalette
+            ? seasonPalette.antd
+            : {
+                colorPrimary: themeMode === "dark" ? "#f0eee6" : "#5e5d59",
+                colorTextLightSolid: themeMode === "dark" ? "#141413" : "#ffffff",
+                colorBgBase: themeMode === "dark" ? "#141413" : "#faf9f5",
+                colorLink: themeMode === "dark" ? "#e8a383" : "#b0532f",
+                colorLinkHover: themeMode === "dark" ? "#f0bfa6" : "#8c3f22",
+              }),
           borderRadius: 8,
         },
       }}
     >
+      {notifContextHolder}
+      <Suspense fallback={null}>
+        <SeasonEffects season={activeSeason} themeMode={themeMode} enabled={seasonSettings.effects} />
+      </Suspense>
       <Layout style={{ minHeight: "100vh", background: "transparent" }}>
         
         {/* Left Sidebar */}
@@ -1979,7 +2259,7 @@ export default function App() {
           }}
         >
           <div style={{ padding: "24px", display: "flex", alignItems: "center", gap: "12px" }}>
-            <img src="/logo.png" alt="" width={40} height={40} style={{ display: "block" }} />
+            <img src={logoFor(activeSeason)} alt="" width={40} height={40} style={{ display: "block" }} />
             <div>
               <div style={{ fontSize: "20px", fontWeight: 600, fontFamily: "Lora, serif", color: "var(--text-primary)", lineHeight: 1.2 }}>LogTime AI</div>
               <div style={{ fontSize: "11px", color: "var(--text-secondary)", fontWeight: 500, letterSpacing: "0.5px" }}>TRỢ LÝ LOG TIME</div>
@@ -2081,9 +2361,10 @@ export default function App() {
                 </Space.Compact>
               )}
 
-              <Tooltip title={themeMode === "dark" ? "Giao diện sáng" : "Giao diện tối"}>
+              <Tooltip title={seasonPalette ? "Đang dùng màu theo mùa (đổi trong Cài đặt)" : themeMode === "dark" ? "Giao diện sáng" : "Giao diện tối"}>
                 <Button
                   type="text"
+                  disabled={!!seasonPalette}
                   icon={themeMode === "dark" ? <SunOutlined /> : <MoonOutlined />}
                   aria-label={themeMode === "dark" ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối"}
                   onClick={() => handleToggleTheme(themeMode !== "dark")}
@@ -2724,6 +3005,182 @@ export default function App() {
                   </Col>
                 </Row>
 
+                {/* KPI cá nhân */}
+                {(() => {
+                  const kpi = computeKpi(userRedmineTickets, kpiEntries, statsFrom.format("YYYY-MM-DD"), dayjs().format("YYYY-MM-DD"), kpiSettings);
+                  const LEVEL: Record<KpiLevel, { color: string; text: string; tag: string }> = {
+                    good: { color: STATUS_COLORS.success, text: "Đạt", tag: "success" },
+                    near: { color: STATUS_COLORS.warning, text: "Gần đạt", tag: "warning" },
+                    bad: { color: STATUS_COLORS.danger, text: "Chưa đạt", tag: "error" },
+                    none: { color: "var(--text-secondary)", text: "Chưa đủ dữ liệu", tag: "default" },
+                  };
+                  return (
+                    <Card
+                      className="glass-panel"
+                      style={{ marginBottom: "24px" }}
+                      title={<span className="panel-title"><AimOutlined /> KPI từ {statsFrom.format("DD/MM/YYYY")}</span>}
+                      extra={<Button size="small" onClick={() => setKpiDraft({ ...kpiSettings })}>Ngưỡng KPI</Button>}
+                      styles={{ body: { padding: "16px 20px" } }}
+                    >
+                      <Row gutter={[24, 16]} align="middle">
+                        <Col xs={24} md={6}>
+                          <div style={{ textAlign: "center" }}>
+                            <div style={{ fontSize: 44, fontWeight: 700, color: LEVEL[kpi.level].color, lineHeight: 1.1 }}>{kpi.score ?? "—"}</div>
+                            <Tag color={LEVEL[kpi.level].tag}>{LEVEL[kpi.level].text}</Tag>
+                            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 6 }}>{kpi.scope} ticket trong kỳ</div>
+                          </div>
+                        </Col>
+                        <Col xs={24} md={18}>
+                          <Row gutter={[16, 12]}>
+                            {kpi.indicators.map((ind) => (
+                              <Col xs={24} sm={12} key={ind.key}>
+                                <Tooltip title={ind.hint}>
+                                  <div>
+                                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 2 }}>
+                                      <Text strong>{ind.label}</Text>
+                                      <Text type="secondary">
+                                        {ind.value === undefined ? "Chưa đủ dữ liệu" : `${ind.value}% (${ind.passed}/${ind.evaluated})`} · mục tiêu {ind.target}%
+                                      </Text>
+                                    </div>
+                                    <Progress percent={Math.min(100, ind.value ?? 0)} size="small" showInfo={false} strokeColor={LEVEL[ind.level].color} />
+                                  </div>
+                                </Tooltip>
+                              </Col>
+                            ))}
+                          </Row>
+                        </Col>
+                      </Row>
+                      {kpi.indicators.find((i) => i.key === "completeness")?.level !== "good" && (
+                        <Text type="secondary" style={{ display: "block", fontSize: 12, marginTop: 8 }}>
+                          Điền đủ ngày bắt đầu, ngày kết thúc và estimate cho ticket để KPI phản ánh đúng. Giờ thực tế tính từ giờ bạn đã log.
+                        </Text>
+                      )}
+                      <Modal
+                        title="Ngưỡng KPI"
+                        open={!!kpiDraft}
+                        okText="Lưu"
+                        cancelText="Hủy"
+                        onCancel={() => setKpiDraft(null)}
+                        onOk={() => {
+                          if (kpiDraft) {
+                            setKpiSettings(kpiDraft);
+                            saveKpiSettings(kpiDraft);
+                          }
+                          setKpiDraft(null);
+                        }}
+                        footer={(_, { OkBtn, CancelBtn }) => (
+                          <>
+                            <Button onClick={() => setKpiDraft({ ...DEFAULT_KPI_SETTINGS })}>Mặc định</Button>
+                            <CancelBtn />
+                            <OkBtn />
+                          </>
+                        )}
+                      >
+                        {kpiDraft && (
+                          <Space direction="vertical" style={{ width: "100%" }}>
+                            {([
+                              ["onTimeTarget", "Đúng hạn tối thiểu (%)"],
+                              ["estimateTarget", "Chính xác estimate tối thiểu (%)"],
+                              ["estimateTolerance", "Độ lệch estimate cho phép (%)"],
+                              ["progressTarget", "Tiến độ tối thiểu (%)"],
+                              ["completenessTarget", "Đủ dữ liệu tối thiểu (%)"],
+                            ] as [keyof KpiSettings, string][]).map(([key, label]) => (
+                              <div key={key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                                <span>{label}</span>
+                                <InputNumber min={1} max={100} value={kpiDraft[key]} onChange={(v) => v && setKpiDraft({ ...kpiDraft, [key]: v })} />
+                              </div>
+                            ))}
+                          </Space>
+                        )}
+                      </Modal>
+                    </Card>
+                  );
+                })()}
+
+                {/* Việc cần làm theo ngày + thống kê từ một ngày */}
+                {(() => {
+                  const dayKey = workDay.format("YYYY-MM-DD");
+                  const dayItems = ticketsForDay(userRedmineTickets, dayKey);
+                  const dayPriority = priorityDistribution(dayItems.map((x) => x.ticket));
+                  const stats = rangeStats(userRedmineTickets, statsFrom.format("YYYY-MM-DD"), dayjs().format("YYYY-MM-DD"));
+                  const reasonTag: Record<string, { text: string; color: string }> = {
+                    overdue: { text: "Quá hạn", color: "red" },
+                    due: { text: "Đến hạn", color: "orange" },
+                    in_progress: { text: "Đang làm", color: "blue" },
+                  };
+                  const statItem = (label: string, value: number, color?: string, hint?: string) => (
+                    <Col xs={12} sm={8} key={label}>
+                      <Tooltip title={hint}>
+                        <div className="glass-stat-card">
+                          <div className="label">{label}</div>
+                          <div className="value" style={color ? { color } : undefined}>{value}</div>
+                        </div>
+                      </Tooltip>
+                    </Col>
+                  );
+                  return (
+                    <Row gutter={[24, 24]} style={{ marginBottom: "24px" }}>
+                      <Col xs={24} lg={14}>
+                        <Card
+                          className="glass-panel"
+                          style={{ height: "100%" }}
+                          title={<span className="panel-title"><CalendarOutlined /> Việc cần làm ngày {workDay.format("DD/MM/YYYY")}</span>}
+                          extra={<DatePicker size="small" value={workDay} allowClear={false} format="DD/MM/YYYY" onChange={(d) => d && setWorkDay(d)} />}
+                          styles={{ body: { padding: "12px 16px" } }}
+                        >
+                          {dayItems.length === 0 ? (
+                            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="Không có ticket nào đến hạn, quá hạn hoặc đang làm" />
+                          ) : (
+                            <>
+                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                                {dayPriority.map((p) => (
+                                  <Tag key={p.name} color={["immediate", "urgent", "high", "cao", "khẩn cấp"].includes(p.name.toLowerCase()) ? "red" : "default"}>
+                                    {p.name}: {p.count}
+                                  </Tag>
+                                ))}
+                              </div>
+                              <Table
+                                size="small"
+                                pagination={dayItems.length > 8 ? { pageSize: 8, size: "small" } : false}
+                                rowKey={(x) => x.ticket.id}
+                                dataSource={dayItems}
+                                columns={[
+                                  { title: "#", width: 70, render: (_: any, x: any) => x.ticket.id },
+                                  { title: "Ticket", ellipsis: true, render: (_: any, x: any) => <span title={x.ticket.subject}>{x.ticket.subject}<br /><Text type="secondary" style={{ fontSize: 11 }}>{x.ticket.project?.name}</Text></span> },
+                                  { title: "Ưu tiên", width: 90, render: (_: any, x: any) => x.ticket.priority?.name },
+                                  { title: "Hạn", width: 90, render: (_: any, x: any) => (x.ticket.due_date ? dayjs(x.ticket.due_date).format("DD/MM") : "—") },
+                                  { title: "", width: 80, render: (_: any, x: any) => <Tag color={reasonTag[x.reason].color}>{reasonTag[x.reason].text}</Tag> },
+                                ]}
+                              />
+                            </>
+                          )}
+                        </Card>
+                      </Col>
+                      <Col xs={24} lg={10}>
+                        <Card
+                          className="glass-panel"
+                          style={{ height: "100%" }}
+                          title={<span className="panel-title"><BarChartOutlined /> Thống kê từ {statsFrom.format("DD/MM/YYYY")}</span>}
+                          extra={<DatePicker size="small" value={statsFrom} allowClear={false} format="DD/MM/YYYY" onChange={(d) => d && setStatsFrom(d)} />}
+                          styles={{ body: { padding: "12px 16px" } }}
+                        >
+                          <Row gutter={[12, 12]}>
+                            {statItem("Tổng ticket", stats.total, undefined, "Ticket được giao cho bạn, tạo từ ngày đã chọn")}
+                            {statItem("Bug", stats.bugs, "var(--danger-color)")}
+                            {statItem("Task & khác", stats.tasks)}
+                            {statItem("Trễ hạn", stats.late, "var(--danger-color)", "Chưa xong mà quá hạn, hoặc xong sau hạn")}
+                            {statItem("Đúng hạn", stats.onTime, "var(--success-color)", "Xong trước hoặc đúng hạn")}
+                            {statItem("Chưa tới hạn", stats.upcoming, "var(--primary-color)")}
+                          </Row>
+                          <Text type="secondary" style={{ display: "block", fontSize: 12, marginTop: 10 }}>
+                            {stats.noDueDate} ticket chưa đặt hạn nên không tính trễ/đúng hạn. Ngày hoàn thành lấy theo lần cập nhật cuối.
+                          </Text>
+                        </Card>
+                      </Col>
+                    </Row>
+                  );
+                })()}
+
                 {/* Charts Row */}
                 <Row gutter={[24, 24]} style={{ marginBottom: "24px" }}>
                   {/* Pie Chart: Trạng thái */}
@@ -3000,6 +3457,156 @@ export default function App() {
             {/* GIAO DIỆN SETTINGS */}
             {activeModule === "settings" && (
               <div style={{ maxWidth: "640px", margin: "0 auto" }}>
+                <Card
+                  className="glass-panel"
+                  style={{ marginBottom: "16px" }}
+                  title={<span className="panel-title"><FireOutlined /> Giao diện theo mùa</span>}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+                    <div>
+                      <div className="field-label">Chế độ</div>
+                      <Segmented
+                        block
+                        value={seasonSettings.mode}
+                        onChange={(v) => updateSeasonSettings({ ...seasonSettings, mode: v as SeasonMode })}
+                        options={[
+                          { label: "Tự động", value: "auto" },
+                          ...SEASONS.map((s) => ({ label: SEASON_LABELS[s], value: s })),
+                          { label: "Tắt", value: "off" },
+                        ]}
+                      />
+                      <Text type="secondary" style={{ display: "block", fontSize: 12, marginTop: 6 }}>
+                        {seasonSettings.mode === "auto"
+                          ? `Tự đổi theo tháng. Hiện tại: ${activeSeason ? SEASON_LABELS[activeSeason] : "—"} (${activeSeason ? SEASON_EFFECT_HINT[activeSeason] : ""}).`
+                          : seasonSettings.mode === "off"
+                            ? "Dùng logo mặc định, không có hiệu ứng."
+                            : SEASON_EFFECT_HINT[seasonSettings.mode]}
+                      </Text>
+                    </div>
+                    <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                      {SEASONS.map((s) => (
+                        <Tooltip key={s} title={SEASON_LABELS[s]}>
+                          <img
+                            src={`/seasons/${s}.png`}
+                            alt={SEASON_LABELS[s]}
+                            width={56}
+                            height={56}
+                            onClick={() => updateSeasonSettings({ ...seasonSettings, mode: s })}
+                            style={{ cursor: "pointer", borderRadius: 12, outline: activeSeason === s ? "2px solid var(--primary-color)" : "none", outlineOffset: 2 }}
+                          />
+                        </Tooltip>
+                      ))}
+                    </div>
+                    {([
+                      ["palette", "Đổi màu giao diện theo mùa", "Dùng bảng màu riêng của mùa thay cho sáng/tối của hệ thống."],
+                      ["edges", "Trang trí viền khung", "Tuyết đọng, lá, hoa, nắng và sóng ở viền các khung."],
+                    ] as ["palette" | "edges", string, string][]).map(([key, label, desc]) => (
+                      <div key={key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                        <div>
+                          <div className="field-label" style={{ marginBottom: 0 }}>{label}</div>
+                          <Text type="secondary" style={{ fontSize: 12 }}>{desc}</Text>
+                        </div>
+                        <Switch
+                          checked={seasonSettings[key]}
+                          disabled={seasonSettings.mode === "off"}
+                          onChange={(v) => updateSeasonSettings({ ...seasonSettings, [key]: v })}
+                        />
+                      </div>
+                    ))}
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <div>
+                        <div className="field-label" style={{ marginBottom: 0 }}>Hiệu ứng rơi toàn màn hình</div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>Tự tắt nếu hệ điều hành bật "giảm chuyển động".</Text>
+                      </div>
+                      <Switch
+                        checked={seasonSettings.effects}
+                        disabled={seasonSettings.mode === "off"}
+                        onChange={(v) => updateSeasonSettings({ ...seasonSettings, effects: v })}
+                      />
+                    </div>
+                  </div>
+                </Card>
+                {otaStatus && (
+                  <Card
+                    className="glass-panel"
+                    style={{ marginBottom: "16px" }}
+                    title={<span className="panel-title"><SettingOutlined /> Cập nhật ứng dụng</span>}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                      <div style={{ fontSize: 13 }}>
+                        <div>
+                          Phiên bản giao diện: <b>{otaStatus.pendingVersion ? `${otaStatus.bundleVersion} → ${otaStatus.pendingVersion}` : otaStatus.bundleVersion}</b>
+                          <Text type="secondary"> · bản cài đặt {otaStatus.shellVersion}</Text>
+                        </div>
+                        <Text type={otaStatus.error ? "danger" : "secondary"} style={{ fontSize: 12 }}>
+                          {otaStatus.error
+                            ? otaStatus.error
+                            : otaStatus.pendingVersion
+                              ? "Đã tải xong bản mới, khởi động lại để áp dụng."
+                              : otaStatus.lastCheck
+                                ? `Đang là bản mới nhất · kiểm tra lúc ${dayjs(otaStatus.lastCheck).format("HH:mm DD/MM")}`
+                                : "Tự kiểm tra cập nhật mỗi 6 giờ từ GitHub Releases."}
+                        </Text>
+                      </div>
+                      {otaStatus.pendingVersion ? (
+                        <Button type="primary" onClick={() => void restartForOta()}>
+                          Khởi động lại để cập nhật
+                        </Button>
+                      ) : (
+                        <Button loading={otaStatus.checking} onClick={() => void refreshOta(true)}>
+                          Kiểm tra cập nhật
+                        </Button>
+                      )}
+                    </div>
+                  </Card>
+                )}
+                <Card
+                  className="glass-panel"
+                  style={{ marginBottom: "16px" }}
+                  title={<span className="panel-title"><SettingOutlined /> Mặc định khi log Redmine</span>}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+                    <div>
+                      <div className="field-label">Tracker cho task con tạo mới</div>
+                      <Select
+                        allowClear
+                        showSearch
+                        style={{ width: "100%" }}
+                        placeholder="Để trống = tracker mặc định của Redmine"
+                        value={redmineDefaults.tracker}
+                        options={redmineTrackers.map((t) => ({ value: t, label: t }))}
+                        onChange={(v) => updateRedmineDefaults({ ...redmineDefaults, tracker: v || undefined })}
+                      />
+                    </div>
+                    <div>
+                      <div className="field-label">Activity mặc định khi log giờ</div>
+                      <Select
+                        allowClear
+                        showSearch
+                        style={{ width: "100%" }}
+                        placeholder={FALLBACK_ACTIVITY}
+                        value={redmineDefaults.activity}
+                        options={redmineActivities.map((t) => ({ value: t, label: t }))}
+                        onChange={(v) => updateRedmineDefaults({ ...redmineDefaults, activity: v || undefined })}
+                      />
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        App ghi nhớ thư mục dự án → project/issue Redmine và task cha đã chọn để lần sau tự gợi ý.
+                      </Text>
+                      <Button
+                        size="small"
+                        danger
+                        onClick={() => {
+                          clearWorkspaceMemory();
+                          antdMessage.success("Đã xóa ánh xạ đã ghi nhớ");
+                        }}
+                      >
+                        Xóa ghi nhớ
+                      </Button>
+                    </div>
+                  </div>
+                </Card>
                 <Card
                   className="glass-panel"
                   title={<span className="panel-title"><RobotOutlined /> Trợ lý AI</span>}
@@ -3309,6 +3916,7 @@ export default function App() {
 
                           return (
                             <Col xs={24} sm={12} md={8} lg={8} xl={6} key={date}>
+                              <Dropdown trigger={["contextMenu"]} menu={dayContextMenu(date, isWeekend)}>
                               <Card
                                 className={dayCardClass}
                                 size="small"
@@ -3418,7 +4026,9 @@ export default function App() {
                                           </div>
                                           <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                                             {localTasks.map((t) => (
-                                              <div key={t.id} className="task-chip">
+                                              <div key={t.id} onContextMenu={(e) => e.stopPropagation()}>
+                                              <Dropdown trigger={["contextMenu"]} menu={taskContextMenu(date, t)}>
+                                              <div className="task-chip">
                                                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
                                                   <Text style={{ fontSize: "12px", fontWeight: 500, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: t.name }}>
                                                     {t.name}
@@ -3463,6 +4073,8 @@ export default function App() {
                                                   />
                                                 </div>
                                               </div>
+                                              </Dropdown>
+                                              </div>
                                             ))}
                                           </div>
                                         </div>
@@ -3501,6 +4113,7 @@ export default function App() {
                                   </div>
                                 )}
                               </Card>
+                              </Dropdown>
                             </Col>
                           );
                         })}
@@ -4179,11 +4792,11 @@ export default function App() {
                   cursor: "pointer",
                   borderRadius: "30px",
                   boxShadow: "var(--glow-shadow-1)",
-                  border: `1px solid ${pomodoroMode === "work" ? "#ef4444" : "#10b981"}`
+                  border: `1px solid ${pomodoroMode === "work" ? "var(--danger-color)" : "var(--success-color)"}`
                 }}
                 onClick={() => setPomodoroMinimized(false)}
               >
-                <Badge status="processing" color={pomodoroMode === "work" ? "#ef4444" : "#10b981"} />
+                <Badge status="processing" color={pomodoroMode === "work" ? "var(--danger-color)" : "var(--success-color)"} />
                 <span style={{ fontSize: "16px", fontWeight: 700, fontFamily: "monospace" }} className={pomodoroRunning ? "pomodoro-timer-active" : ""}>
                    {Math.floor(pomodoroSeconds / 60)}:{(pomodoroSeconds % 60).toString().padStart(2, "0")}
                 </span>
@@ -4200,7 +4813,7 @@ export default function App() {
                 style={{ 
                   width: "260px", 
                   boxShadow: "var(--glow-shadow-2)", 
-                  border: `1px solid ${pomodoroMode === "work" ? "#ef444455" : "#10b98155"}`,
+                  border: `1px solid ${pomodoroMode === "work" ? "color-mix(in srgb, var(--danger-color) 33%, transparent)" : "color-mix(in srgb, var(--success-color) 33%, transparent)"}`,
                   borderRadius: "20px"
                 }}
                 title={
@@ -4230,7 +4843,7 @@ export default function App() {
                          </div>
                        )}
                        width={140}
-                       strokeColor={pomodoroMode === "work" ? "#ef4444" : "#10b981"}
+                       strokeColor={pomodoroMode === "work" ? "var(--danger-color)" : "var(--success-color)"}
                        trailColor="rgba(0,0,0,0.05)"
                        strokeWidth={6}
                      />
@@ -4258,8 +4871,8 @@ export default function App() {
                        icon={pomodoroRunning ? <PauseOutlined /> : <PlayCircleOutlined />} 
                        onClick={() => setPomodoroRunning(!pomodoroRunning)}
                        style={{ 
-                         background: pomodoroMode === "work" ? "#ef4444" : "#10b981",
-                         borderColor: pomodoroMode === "work" ? "#ef4444" : "#10b981",
+                         background: pomodoroMode === "work" ? "var(--danger-color)" : "var(--success-color)",
+                         borderColor: pomodoroMode === "work" ? "var(--danger-color)" : "var(--success-color)",
                          height: "40px",
                          paddingLeft: "24px",
                          paddingRight: "24px"
@@ -4306,9 +4919,10 @@ export default function App() {
                   display: "flex", 
                   alignItems: "center", 
                   justifyContent: "center", 
-                  background: "#ef4444", 
-                  borderColor: "#ef4444",
-                  boxShadow: "0 8px 25px rgba(239, 68, 68, 0.4)",
+                  background: "var(--primary-color)",
+                  borderColor: "var(--primary-color)",
+                  color: "var(--bubble-user-text)",
+                  boxShadow: "0 8px 25px color-mix(in srgb, var(--primary-color) 40%, transparent)",
                   fontSize: "24px"
                 }}
               />
@@ -4316,6 +4930,7 @@ export default function App() {
           )}
         </div>
       </Layout>
+      <Suspense fallback={null}>
       {logConfirmEntries && (
         <LogTimeConfirmModal
           entries={logConfirmEntries}
@@ -4342,6 +4957,7 @@ export default function App() {
           onClose={() => setActivitySummaryDate(null)}
         />
       )}
+      </Suspense>
     </ConfigProvider>
   );
 }

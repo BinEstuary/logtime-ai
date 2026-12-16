@@ -147,6 +147,8 @@ const updateMcpConfig = (file: string, redmineBin: string, server: string, apiKe
   fs.writeFileSync(file, JSON.stringify(config, null, 2), 'utf8')
 }
 
+const agentHistoryCache = new Map<string, { at: number; value: Awaited<ReturnType<typeof readAgentHistory>> }>()
+
 export function createApiMiddleware(options: ApiOptions) {
   const { redmineBin, dataDir } = options
   const tracker = options.enableLocalActivity ? getActivityTracker(activityDataDir()) : undefined
@@ -290,6 +292,26 @@ profiles:
           }
         }
 
+        // 5b2. Tracker và Activity hiện có trên Redmine (cho trang cài đặt mặc định khi log)
+        case 'GET /api/redmine/trackers': {
+          try {
+            const { stdout } = await runRedmine(redmineBin, ['trackers', 'list', '-o', 'json'])
+            return sendJson(res, 200, stdout || '[]')
+          } catch (e) {
+            return sendRedmineError(res, e)
+          }
+        }
+
+        case 'GET /api/redmine/activities': {
+          try {
+            const { stdout } = await runRedmine(redmineBin, ['api', '/enumerations/time_entry_activities.json'])
+            const list = (JSON.parse(stdout || '{}').time_entry_activities || []).filter((a: any) => a.active !== false)
+            return sendJson(res, 200, list.map((a: any) => ({ id: a.id, name: a.name })))
+          } catch (e) {
+            return sendRedmineError(res, e)
+          }
+        }
+
         // 5c. Chi tiết một issue kèm danh sách task con
         case 'GET /api/redmine/issue': {
           const id = parsePositiveId(url.searchParams.get('id'))
@@ -305,7 +327,7 @@ profiles:
 
         // 6. Tạo issue (subtask) trên Redmine
         case 'POST /api/redmine/create-issue': {
-          const { project, parent, subject, description, estimatedHours, allowRoot } = await readBody(req)
+          const { project, parent, subject, description, estimatedHours, allowRoot, startDate, dueDate, tracker: trackerName } = await readBody(req)
           if (typeof subject !== 'string' || !subject.trim()) {
             return sendJson(res, 400, { success: false, error: 'Subject is required' })
           }
@@ -338,6 +360,16 @@ profiles:
             if (!Number.isFinite(est) || est < 0) return sendJson(res, 400, { success: false, error: 'Số giờ ước lượng không hợp lệ' })
             if (est > 0) args.push('--estimated-hours', String(est))
           }
+          for (const [flag, value] of [['--start-date', startDate], ['--due-date', dueDate]] as const) {
+            if (value === undefined || value === null || value === '') continue
+            if (!isValidDate(value)) return sendJson(res, 400, { success: false, error: 'Ngày bắt đầu/kết thúc không hợp lệ' })
+            args.push(flag, value)
+          }
+          if (trackerName !== undefined && trackerName !== null && trackerName !== '') {
+            const t = String(trackerName).trim()
+            if (!/^[\p{L}\p{N} _.-]{1,60}$/u.test(t)) return sendJson(res, 400, { success: false, error: 'Tracker không hợp lệ' })
+            args.push('--tracker', t)
+          }
           try {
             const { stdout } = await runRedmine(redmineBin, args)
             return sendJson(res, 200, stdout)
@@ -356,6 +388,12 @@ profiles:
           const limit = String(parsePositiveId(url.searchParams.get('limit')) || 150)
           const args = ['time', 'list', '-o', 'json', '--limit', limit]
           if (userId !== 'all') args.push('--user', userId)
+          for (const [flag, key] of [['--from', 'from'], ['--to', 'to']] as const) {
+            const value = url.searchParams.get(key)
+            if (!value) continue
+            if (!isValidDate(value)) return sendJson(res, 400, { success: false, error: `${key} phải có dạng YYYY-MM-DD` })
+            args.push(flag, value)
+          }
           try {
             const { stdout } = await runRedmine(redmineBin, args)
             return sendJson(res, 200, stdout || '[]')
@@ -397,7 +435,14 @@ profiles:
             .split(',')
             .filter((s): s is AgentSource => (ALL_AGENT_SOURCES as string[]).includes(s))
           if (!isValidDate(date)) return sendJson(res, 400, { success: false, error: INVALID_DATE })
-          const result = await readAgentHistory(date, sources)
+          // Cache ngắn: mở modal tóm tắt lặp lại (hoặc đổi qua lại giữa các ngày) không phải quét lại toàn bộ lịch sử agent
+          const cacheKey = `${date}|${sources.join(',')}`
+          const isToday = date >= new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10)
+          const hit = agentHistoryCache.get(cacheKey)
+          if (hit && Date.now() - hit.at < (isToday ? 20_000 : 10 * 60_000)) return sendJson(res, 200, { success: true, ...hit.value })
+          const result = await readAgentHistory(date, sources, tracker?.eventsOf(date))
+          agentHistoryCache.set(cacheKey, { at: Date.now(), value: result })
+          if (agentHistoryCache.size > 30) agentHistoryCache.delete(agentHistoryCache.keys().next().value as string)
           return sendJson(res, 200, { success: true, ...result })
         }
 

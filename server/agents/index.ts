@@ -11,6 +11,7 @@ import { readClineFamilyHistory } from './cline'
 import { readCursorHistory } from './cursor'
 import { readWindsurfHistory } from './windsurf'
 import { readCopilotChatHistory } from './copilot-chat'
+import { readT3CodeHistory } from './t3code'
 
 export const AGENT_READERS = {
   codex: readCodexHistory,
@@ -24,6 +25,7 @@ export const AGENT_READERS = {
   cursor: readCursorHistory,
   windsurf: readWindsurfHistory,
   'copilot-chat': readCopilotChatHistory,
+  t3code: readT3CodeHistory,
 } as const satisfies Record<string, (date: string, homeDir: string) => Promise<AgentSourceResult>>
 
 export type AgentReaderId = keyof typeof AGENT_READERS
